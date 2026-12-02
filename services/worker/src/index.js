@@ -2,19 +2,55 @@ const { createClient } = require('redis');
 const { Pool } = require('pg');
 const { nextStatus, estimateEta } = require('./process');
 
-const pool = new Pool({
-  host: process.env.DB_HOST || 'localhost',
-  port: 5432,
-  user: 'beacon_admin',
-  password: 'Beacon@2024!',
-  database: 'beacon',
-});
+function required(name) {
+  const value = process.env[name];
+  if (!value || value.trim() === '') {
+    throw new Error('Missing required environment variable: ' + name);
+  }
+  return value;
+}
 
-const redis = createClient({ url: process.env.REDIS_URL || 'redis://localhost:6379' });
+const config = {
+  db: {
+    host: process.env.DB_HOST || 'localhost',
+    port: parseInt(process.env.DB_PORT || '5432', 10),
+    user: required('DB_USER'),
+    password: required('DB_PASSWORD'),
+    database: required('DB_NAME'),
+  },
+  redisUrl: process.env.REDIS_URL || 'redis://localhost:6379',
+  maxAttempts: parseInt(process.env.WORKER_MAX_ATTEMPTS || '5', 10),
+  baseBackoffMs: parseInt(process.env.WORKER_BASE_BACKOFF_MS || '1000', 10),
+};
+
+const QUEUE = 'order_events';
+const PROCESSING = 'order_events_processing';
+const DEAD_LETTER = 'order_events_dead';
+
+const pool = new Pool(config.db);
+
+const redis = createClient({ url: config.redisUrl });
 redis.on('error', (e) => console.log('redis error', e.message));
 
-// keep everything we handled so we can debug later
-const history = [];
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function recoverInFlight() {
+  let moved = 0;
+  try {
+    while (true) {
+      const item = await redis.lMove(PROCESSING, QUEUE, 'LEFT', 'RIGHT');
+      if (!item) break;
+      moved += 1;
+    }
+  } catch (e) {
+    console.log('failed to recover in-flight events:', e.message);
+  }
+  if (moved > 0) {
+    console.log('recovered', moved, 'in-flight event(s)');
+  }
+}
 
 async function handle(evt) {
   const eta = estimateEta(evt.distanceKm || 2);
@@ -23,23 +59,69 @@ async function handle(evt) {
     eta,
     evt.id,
   ]);
-  history.push({ evt, at: Date.now(), snapshot: Buffer.alloc(256 * 1024, 'x') });
-  console.log('handled order', evt.id, 'total so far', history.length);
+  console.log('handled order', evt.id);
+}
+
+function parseEvent(raw) {
+  try {
+    return JSON.parse(raw);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function retryOrDeadLetter(raw, evt, error) {
+  const safeEvent = evt && typeof evt === 'object' ? evt : { raw };
+  const attempts = (safeEvent.attempts || 0) + 1;
+
+  if (attempts >= config.maxAttempts) {
+    await redis.lPush(
+      DEAD_LETTER,
+      JSON.stringify({ ...safeEvent, attempts, error: error.message })
+    );
+    await redis.lRem(PROCESSING, 1, raw);
+    console.log('moved event to dead letter queue after', attempts, 'attempts');
+    return;
+  }
+
+  const delay = config.baseBackoffMs * 2 ** (attempts - 1);
+  setTimeout(async () => {
+    try {
+      await redis.lPush(QUEUE, JSON.stringify({ ...safeEvent, attempts }));
+      await redis.lRem(PROCESSING, 1, raw);
+    } catch (e) {
+      console.log('failed to requeue event:', e.message);
+    }
+  }, delay);
 }
 
 async function main() {
   await redis.connect();
+  await recoverInFlight();
   console.log('worker started');
   while (true) {
+    let raw = null;
     try {
-      const res = await redis.brPop('order_events', 5);
-      if (res) {
-        await handle(JSON.parse(res.element));
-      }
+      raw = await redis.blMove(QUEUE, PROCESSING, 'RIGHT', 'LEFT', 5);
     } catch (e) {
-      console.log('error:', e.message);
+      console.log('failed to read from queue:', e.message);
+      await sleep(config.baseBackoffMs);
+      continue;
+    }
+    if (!raw) continue;
+
+    const evt = parseEvent(raw);
+    try {
+      await handle(evt);
+      await redis.lRem(PROCESSING, 1, raw);
+    } catch (e) {
+      console.log('failed to process event:', e.message);
+      await retryOrDeadLetter(raw, evt, e);
     }
   }
 }
 
-main();
+main().catch((e) => {
+  console.error('worker crashed:', e.message);
+  process.exit(1);
+});

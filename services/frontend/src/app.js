@@ -1,14 +1,23 @@
-const API = 'http://localhost:3000/api';
+const API = window.__API_BASE__ || '/api';
 
 async function loadOrders() {
   const res = await fetch(API + '/orders');
   const orders = await res.json();
+  if (!Array.isArray(orders)) {
+    return;
+  }
   const list = document.getElementById('orders');
-  list.innerHTML = '';
+  list.textContent = '';
   orders.forEach((o) => {
     const li = document.createElement('li');
-    li.innerHTML = '<b>#' + o.id + '</b> ' + o.customer + ' - ' + o.item +
-      ' <em>' + o.status + '</em> (' + o.eta_text + ')';
+    const id = document.createElement('b');
+    id.textContent = '#' + o.id;
+    li.appendChild(id);
+    li.appendChild(document.createTextNode(' ' + o.customer + ' - ' + o.item + ' '));
+    const status = document.createElement('em');
+    status.textContent = o.status;
+    li.appendChild(status);
+    li.appendChild(document.createTextNode(' (' + o.eta_text + ')'));
     list.appendChild(li);
   });
 }

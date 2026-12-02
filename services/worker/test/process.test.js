@@ -15,6 +15,9 @@ test('nextStatus throws on a bad status', () => {
   assert.throws(() => nextStatus('lost'));
 });
 
-test('eta for a 2km order is at most 16 minutes', () => {
-  assert.ok(estimateEta(2) <= 16);
+test('eta for a 2km order is between 14 and 17 minutes', () => {
+  for (let i = 0; i < 100; i += 1) {
+    const eta = estimateEta(2);
+    assert.ok(eta >= 14 && eta <= 17, 'unexpected eta: ' + eta);
+  }
 });
