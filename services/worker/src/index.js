@@ -32,6 +32,18 @@ const pool = new Pool(config.db);
 const redis = createClient({ url: config.redisUrl });
 redis.on('error', (e) => console.log('redis error', e.message));
 
+const fs = require('fs');
+const HEARTBEAT_FILE = process.env.HEARTBEAT_FILE || '/tmp/worker-heartbeat';
+const HEARTBEAT_INTERVAL_MS = parseInt(process.env.HEARTBEAT_INTERVAL_MS || '5000', 10);
+
+function writeHeartbeat() {
+  try {
+    fs.writeFileSync(HEARTBEAT_FILE, String(Date.now()));
+  } catch (e) {
+    console.log('failed to write heartbeat:', e.message);
+  }
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -98,8 +110,11 @@ async function retryOrDeadLetter(raw, evt, error) {
 async function main() {
   await redis.connect();
   await recoverInFlight();
+  writeHeartbeat();
+  setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS).unref();
   console.log('worker started');
   while (true) {
+    writeHeartbeat();
     let raw = null;
     try {
       raw = await redis.blMove(QUEUE, PROCESSING, 'RIGHT', 'LEFT', 5);

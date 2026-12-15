@@ -13,23 +13,68 @@ app.use(express.json());
 
 console.log('Starting Beacon API on port', config.port);
 
-app.get('/health', async (req, res) => {
-  const checks = { postgres: false, redis: false };
+async function checkPostgres() {
+  const timeoutMs = parseInt(process.env.HEALTHCHECK_TIMEOUT_MS || '2000', 10);
+  let timer;
   try {
-    await pool.query('SELECT 1');
-    checks.postgres = true;
+    await Promise.race([
+      pool.query('SELECT 1'),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('postgres health check timeout')), timeoutMs);
+      }),
+    ]);
+    return { ok: true };
   } catch (e) {
     console.error('health check: postgres unavailable:', e.message);
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
   }
+}
+
+async function checkRedis() {
+  const timeoutMs = parseInt(process.env.HEALTHCHECK_TIMEOUT_MS || '2000', 10);
+  let timer;
   try {
-    await redis.ping();
-    checks.redis = true;
+    await Promise.race([
+      redis.ping(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('redis health check timeout')), timeoutMs);
+      }),
+    ]);
+    return { ok: true };
   } catch (e) {
     console.error('health check: redis unavailable:', e.message);
+    return { ok: false };
+  } finally {
+    clearTimeout(timer);
   }
-  const ok = checks.postgres && checks.redis;
-  res.status(ok ? 200 : 503).json({ status: ok ? 'ok' : 'degraded', checks });
-});
+}
+
+async function healthHandler(req, res) {
+  const [pg, rd] = await Promise.all([checkPostgres(), checkRedis()]);
+  const postgres = pg.ok ? 'healthy' : 'unhealthy';
+  const redisStatus = rd.ok ? 'healthy' : 'unhealthy';
+  const healthy = pg.ok && rd.ok;
+  res.status(healthy ? 200 : 503).json({
+    status: healthy ? 'healthy' : 'unhealthy',
+    postgres,
+    redis: redisStatus,
+  });
+}
+
+function versionHandler(req, res) {
+  res.json({
+    commit_sha: process.env.COMMIT_SHA || 'unknown',
+    build_time: process.env.BUILD_TIME || 'unknown',
+    github_username: process.env.GITHUB_USERNAME || 'unknown',
+  });
+}
+
+app.get('/health', healthHandler);
+app.get('/api/health', healthHandler);
+app.get('/version', versionHandler);
+app.get('/api/version', versionHandler);
 
 app.get('/api/orders', async (req, res) => {
   try {
