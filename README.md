@@ -166,7 +166,7 @@ flowchart LR
 ```
 
 - **Pipeline Hygiene (`Jenkinsfile`):** `disableConcurrentBuilds()`, `buildDiscarder`, stage `timeout()`s, `branch 'main'` deployment guard, and `cleanWs()`.
-- **Credentials & Webhook:** Setup instructions are in [docs/MANUAL_SETUP.md](file:///home/vikash/orbit-beacon/docs/MANUAL_SETUP.md).
+- **Credentials & Webhook:** Setup instructions are in [docs/MANUAL_SETUP.md](docs/MANUAL_SETUP.md).
 
 ---
 
@@ -185,8 +185,8 @@ sequenceDiagram
     Note over B: Stop old Blue containers (image kept for rollback)
 ```
 
-- **HTTPS:** [nginx/default.prod.conf.template](file:///home/vikash/orbit-beacon/nginx/default.prod.conf.template) + [scripts/init-letsencrypt.sh](file:///home/vikash/orbit-beacon/scripts/init-letsencrypt.sh) configure Let's Encrypt Certbot webroot, 301 HTTP→HTTPS redirect, TLS 1.2/1.3, HSTS, and renewal cron.
-- **Firewall:** [scripts/setup-firewall.sh](file:///home/vikash/orbit-beacon/scripts/setup-firewall.sh) configures UFW to allow only ports `22`, `80`, and `443`.
+- **HTTPS:** [nginx/default.prod.conf.template](nginx/default.prod.conf.template) + [scripts/init-letsencrypt.sh](scripts/init-letsencrypt.sh) configure Let's Encrypt Certbot webroot, 301 HTTP→HTTPS redirect, TLS 1.2/1.3, HSTS, and renewal cron (with GID `101` read permissions for the non-root Nginx container).
+- **Firewall:** [scripts/setup-firewall.sh](scripts/setup-firewall.sh) configures UFW to allow only ports `22`, `80`, and `443`.
 - **Single Worker:** Only one active `worker` runs at a time so two workers don't race on `order_events`.
 - **Rollback Limitation:** `./scripts/deploy-blue-green.sh --rollback` restores the previous healthy color and tag automatically, but irreversible SQL migrations (e.g., `DROP COLUMN`) cannot be undone by container rollback.
 
@@ -228,22 +228,36 @@ sequenceDiagram
 
 ---
 
-## 13. Failure Drills
+## 13. Failure Drills & Failure Analysis
 
-Automated in [scripts/failure-drills.sh](file:///home/vikash/orbit-beacon/scripts/failure-drills.sh):
-1. **PostgreSQL Unavailability:** Stopping `postgres` causes `/api/health` to return `503` within 2s; starting `postgres` restores `200`.
-2. **Redis Unavailability:** Stopping `redis` causes `/api/health` to return `503` and pauses worker heartbeat updates; starting `redis` restores `200`.
-3. **Worker Failure:** Creating an order while `worker` is stopped queues it in `order_events`; starting `worker` drains and processes it to `preparing`.
-4. **API Kill:** Killing `api` recovers via `restart: unless-stopped` / `docker compose start`.
+Controlled local failure drills are scripted in [scripts/failure-drills.sh](scripts/failure-drills.sh) (to be executed on a Docker host; not yet run live in this environment):
+
+1. **PostgreSQL Unavailability:** Stopping `postgres` causes `/api/health` to return `503` within 2s (`HEALTHCHECK_TIMEOUT_MS=2000`); starting `postgres` restores `200`.
+2. **Redis Unavailability:** Stopping `redis` causes `/api/health` to return `503` and pauses worker heartbeat updates (`worker` becomes `unhealthy` after 30s); starting `redis` restores `200`.
+3. **Worker Failure:** Creating an order while `worker` is stopped queues the event in `order_events`; starting `worker` drains the queue and updates the order to `preparing`.
+4. **Container Crashes (API / Worker / Nginx):** Killing `api`, `worker`, or `nginx` triggers `restart: unless-stopped`. On `worker` crash, `recoverInFlight()` moves any stranded items from `order_events_processing` back to `order_events` on startup.
+5. **Registry Unavailability (GHCR):** If GHCR is unreachable during `deploy-blue-green.sh` (`docker compose pull`), the script exits before touching the running active color or Nginx upstreams, so live production traffic continues unaffected. **Limitation:** A new commit cannot be deployed until registry connectivity recovers.
+6. **VM Reboot:** On VM reboot, Docker restarts all containers with `restart: unless-stopped` following `depends_on: condition: service_healthy`. Named volumes (`postgres_data`, `redis_data`) preserve database rows and AOF-persisted Redis queues, `runMigrations()` skips already-applied migrations in `schema_migrations`, and `recoverInFlight()` requeues any interrupted jobs. **Limitation:** Single-VM downtime occurs for the duration of the host reboot (~30–60s).
 
 ---
 
 ## 14. Verification Evidence & Task Matrix
 
+### Locally Executed & Verified
 - `./scripts/lint.sh`: JS syntax lint (`node --check`) passed on `api`, `worker`, `frontend`; unit tests passed (`api`: 8 passed, 1 skipped integration test requiring `RUN_INTEGRATION=1`; `worker`: 4 passed; `frontend`: 7 passed); `bash -n` passed on all 9 scripts; `docker compose config --quiet` passed.
 - `./scripts/build.sh --print-meta`: Resolved `COMMIT_SHA`, UTC `BUILD_TIME`, and `GITHUB_USERNAME=vikashdharsan245-byte`.
-- `docker compose -f docker-compose.prod.yml --env-file .env.example config --quiet`: Valid.
-- Full checklist: [docs/TASK_TRACKER.md](file:///home/vikash/orbit-beacon/docs/TASK_TRACKER.md) | Demo script: [docs/DEMO_GUIDE.md](file:///home/vikash/orbit-beacon/docs/DEMO_GUIDE.md) | PI prep: [docs/PI_PREPARATION.md](file:///home/vikash/orbit-beacon/docs/PI_PREPARATION.md).
+- `docker compose -f docker-compose.prod.yml --env-file .env.example config --quiet`: Valid (with commit-SHA tags required, no `:latest` fallback).
+- `cd services/frontend && npm run build && npm test`: Fingerprinted JS/CSS assets built and 7 security tests passed.
+
+### Implemented but Externally Unverified (Requires Docker Host / Cloud VM / Jenkins)
+- Live `docker compose build` / `docker compose up -d` and runtime `curl` checks against Nginx, `/api/health`, `/api/version`, and `scripts/failure-drills.sh`.
+- Jenkins pipeline execution (`Jenkinsfile`), Gitleaks, Trivy scans, GHCR push, and GitHub webhook trigger.
+- Cloud VM deployment (`scripts/deploy-blue-green.sh`), UFW firewall (`scripts/setup-firewall.sh`), and Let's Encrypt TLS certificate issuance (`scripts/init-letsencrypt.sh`).
+
+### Credential Rotation Status
+- Historical `services/api/.env.production` (commits `753b60b` / `6198796`) was removed from `HEAD` and allowlisted narrowly in `.gitleaks.toml`. Rotation/revocation steps for the old database password, Redis password, JWT secret, and GitHub token are documented in [docs/MANUAL_SETUP.md](docs/MANUAL_SETUP.md) without displaying any secret values.
+
+- Full checklist: [docs/TASK_TRACKER.md](docs/TASK_TRACKER.md) | Demo script: [docs/DEMO_GUIDE.md](docs/DEMO_GUIDE.md) | PI prep: [docs/PI_PREPARATION.md](docs/PI_PREPARATION.md).
 
 ---
 

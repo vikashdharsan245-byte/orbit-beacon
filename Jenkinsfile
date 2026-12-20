@@ -29,6 +29,7 @@ pipeline {
             steps {
                 checkout scm
                 script {
+                    env.DEPLOY_COMPLETED = 'false'
                     env.COMMIT_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
                     env.SHORT_SHA  = sh(script: 'git rev-parse --short=8 HEAD', returnStdout: true).trim()
                     env.BUILD_TIME = sh(script: 'date -u +"%Y-%m-%dT%H:%M:%SZ"', returnStdout: true).trim()
@@ -56,7 +57,7 @@ pipeline {
                 timeout(time: 5, unit: 'MINUTES')
             }
             steps {
-                sh '''
+                sh '''#!/usr/bin/env bash
                     set -euo pipefail
                     if command -v gitleaks >/dev/null 2>&1; then
                         gitleaks detect --source . --config .gitleaks.toml --redact --report-format json --report-path gitleaks-report.json --exit-code 1
@@ -78,7 +79,7 @@ pipeline {
                 timeout(time: 10, unit: 'MINUTES')
             }
             steps {
-                sh '''
+                sh '''#!/usr/bin/env bash
                     set -euo pipefail
                     docker build \
                         --build-arg COMMIT_SHA="${COMMIT_SHA}" \
@@ -116,7 +117,7 @@ pipeline {
                 timeout(time: 10, unit: 'MINUTES')
             }
             steps {
-                sh '''
+                sh '''#!/usr/bin/env bash
                     set -euo pipefail
                     mkdir -p "${TRIVY_CACHE_DIR}" trivy-reports
                     scan_image() {
@@ -137,6 +138,8 @@ pipeline {
                     scan_image worker "${WORKER_IMAGE}"
                     scan_image frontend "${FRONTEND_IMAGE}"
                     scan_image nginx "${NGINX_IMAGE}"
+                    scan_image postgres "postgres:16.4-alpine"
+                    scan_image redis "redis:7.2.5-alpine"
                 '''
             }
             post {
@@ -155,13 +158,12 @@ pipeline {
             }
             steps {
                 withCredentials([usernamePassword(credentialsId: 'ghcr-credentials', usernameVariable: 'GHCR_USER', passwordVariable: 'GHCR_PASS')]) {
-                    sh '''
+                    sh '''#!/usr/bin/env bash
                         set -euo pipefail
                         echo "${GHCR_PASS}" | docker login "${REGISTRY}" -u "${GHCR_USER}" --password-stdin
                         for svc in api worker frontend nginx; do
                             docker push "${IMAGE_PREFIX}-${svc}:${COMMIT_SHA}"
-                            docker tag "${IMAGE_PREFIX}-${svc}:${COMMIT_SHA}" "${IMAGE_PREFIX}-${svc}:latest"
-                            docker push "${IMAGE_PREFIX}-${svc}:latest"
+                            docker push "${IMAGE_PREFIX}-${svc}:${SHORT_SHA}"
                         done
                         docker logout "${REGISTRY}"
                     '''
@@ -185,7 +187,7 @@ pipeline {
                     usernamePassword(credentialsId: 'ghcr-credentials', usernameVariable: 'GHCR_USER', passwordVariable: 'GHCR_PASS')
                 ]) {
                     sshagent(credentials: ['deploy-ssh-key']) {
-                        sh '''
+                        sh '''#!/usr/bin/env bash
                             set -euo pipefail
                             mkdir -p ~/.ssh
                             chmod 700 ~/.ssh
@@ -200,6 +202,9 @@ pipeline {
                         '''
                     }
                 }
+                script {
+                    env.DEPLOY_COMPLETED = 'true'
+                }
             }
         }
 
@@ -212,7 +217,7 @@ pipeline {
             }
             steps {
                 withCredentials([string(credentialsId: 'deploy-app-url', variable: 'APP_URL')]) {
-                    sh '''
+                    sh '''#!/usr/bin/env bash
                         set -euo pipefail
                         EXPECTED_COMMIT="${COMMIT_SHA}" EXPECTED_USER="${GITHUB_USERNAME}" ./scripts/smoke-test.sh "${APP_URL}"
                     '''
@@ -224,15 +229,15 @@ pipeline {
     post {
         failure {
             script {
-                if (env.BRANCH_NAME == 'main' && env.COMMIT_SHA) {
-                    echo "Pipeline failed on main; attempting automatic rollback if deployment occurred..."
+                if (env.BRANCH_NAME == 'main' && env.DEPLOY_COMPLETED == 'true') {
+                    echo "Post-deploy verification failed on main; rolling back to previous healthy deployment..."
                     withCredentials([
                         string(credentialsId: 'deploy-vm-host', variable: 'VM_HOST'),
                         string(credentialsId: 'deploy-vm-user', variable: 'VM_USER'),
                         string(credentialsId: 'deploy-known-hosts', variable: 'VM_KNOWN_HOSTS')
                     ]) {
                         sshagent(credentials: ['deploy-ssh-key']) {
-                            sh '''
+                            sh '''#!/usr/bin/env bash
                                 set +e
                                 mkdir -p ~/.ssh && chmod 700 ~/.ssh
                                 printf '%s\n' "${VM_KNOWN_HOSTS}" > ~/.ssh/known_hosts

@@ -2,7 +2,7 @@
 # Render with envsubst '${DOMAIN}' < default.prod.conf.template > default.prod.conf
 
 server {
-    listen 80;
+    listen 8080;
     server_name ${DOMAIN};
 
     # Let's Encrypt HTTP-01 challenge webroot
@@ -22,7 +22,7 @@ server {
 }
 
 server {
-    listen 443 ssl;
+    listen 8443 ssl;
     http2 on;
     server_name ${DOMAIN};
 

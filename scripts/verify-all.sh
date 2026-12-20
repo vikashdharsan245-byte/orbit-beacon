@@ -14,7 +14,8 @@ echo "=== Step 2: Build metadata check ==="
 ./scripts/build.sh --print-meta
 
 echo "=== Step 3: Prod Compose syntax ==="
-docker compose -f docker-compose.prod.yml --env-file .env.example config --quiet
+BLUE_TAG=verify-sha GREEN_TAG=verify-sha WORKER_TAG=verify-sha NGINX_TAG=verify-sha \
+  docker compose -f docker-compose.prod.yml --env-file .env.example config --quiet
 echo "Prod compose config: VALID"
 
 if ! docker info >/dev/null 2>&1; then
