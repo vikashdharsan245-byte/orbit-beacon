@@ -1,3 +1,4 @@
+const fs = require('fs');
 const { createClient } = require('redis');
 const { Pool } = require('pg');
 const { nextStatus, estimateEta } = require('./process');
@@ -32,9 +33,12 @@ const pool = new Pool(config.db);
 const redis = createClient({ url: config.redisUrl });
 redis.on('error', (e) => console.log('redis error', e.message));
 
-const fs = require('fs');
 const HEARTBEAT_FILE = process.env.HEARTBEAT_FILE || '/tmp/worker-heartbeat';
-const HEARTBEAT_INTERVAL_MS = parseInt(process.env.HEARTBEAT_INTERVAL_MS || '5000', 10);
+const DB_CHECK_INTERVAL_MS = parseInt(process.env.DB_CHECK_INTERVAL_MS || '15000', 10);
+
+let shuttingDown = false;
+let lastDbCheckAt = 0;
+let lastDbHealthy = false;
 
 function writeHeartbeat() {
   try {
@@ -46,6 +50,24 @@ function writeHeartbeat() {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function checkPostgresHealth(force = false) {
+  const now = Date.now();
+  if (!force && lastDbHealthy && now - lastDbCheckAt < DB_CHECK_INTERVAL_MS) {
+    return true;
+  }
+  try {
+    await pool.query('SELECT 1');
+    lastDbHealthy = true;
+    lastDbCheckAt = now;
+    return true;
+  } catch (e) {
+    lastDbHealthy = false;
+    lastDbCheckAt = now;
+    console.log('postgres health check failed:', e.message);
+    return false;
+  }
 }
 
 async function recoverInFlight() {
@@ -65,6 +87,9 @@ async function recoverInFlight() {
 }
 
 async function handle(evt) {
+  if (!evt || typeof evt !== 'object' || !evt.id) {
+    throw new Error('invalid event payload');
+  }
   const eta = estimateEta(evt.distanceKm || 2);
   await pool.query('UPDATE orders SET status = $1, eta_minutes = $2 WHERE id = $3', [
     nextStatus('placed'),
@@ -82,17 +107,21 @@ function parseEvent(raw) {
   }
 }
 
+async function moveToDeadLetter(raw, safeEvent, attempts, reason) {
+  await redis.lPush(
+    DEAD_LETTER,
+    JSON.stringify({ ...safeEvent, attempts, error: reason })
+  );
+  await redis.lRem(PROCESSING, 1, raw);
+}
+
 async function retryOrDeadLetter(raw, evt, error) {
   const safeEvent = evt && typeof evt === 'object' ? evt : { raw };
   const attempts = (safeEvent.attempts || 0) + 1;
 
-  if (attempts >= config.maxAttempts) {
-    await redis.lPush(
-      DEAD_LETTER,
-      JSON.stringify({ ...safeEvent, attempts, error: error.message })
-    );
-    await redis.lRem(PROCESSING, 1, raw);
-    console.log('moved event to dead letter queue after', attempts, 'attempts');
+  if (!evt || attempts >= config.maxAttempts) {
+    await moveToDeadLetter(raw, safeEvent, attempts, error.message);
+    console.log('moved event to dead letter queue after', attempts, 'attempt(s)');
     return;
   }
 
@@ -104,17 +133,35 @@ async function retryOrDeadLetter(raw, evt, error) {
     } catch (e) {
       console.log('failed to requeue event:', e.message);
     }
-  }, delay);
+  }, delay).unref();
+}
+
+async function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log('worker shutting down on', signal);
+  try {
+    await redis.quit();
+  } catch (_) {}
+  try {
+    await pool.end();
+  } catch (_) {}
+  process.exit(0);
 }
 
 async function main() {
   await redis.connect();
+  await checkPostgresHealth(true);
   await recoverInFlight();
-  writeHeartbeat();
-  setInterval(writeHeartbeat, HEARTBEAT_INTERVAL_MS).unref();
-  console.log('worker started');
-  while (true) {
+  if (lastDbHealthy) {
     writeHeartbeat();
+  }
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
+
+  console.log('worker started');
+  while (!shuttingDown) {
     let raw = null;
     try {
       raw = await redis.blMove(QUEUE, PROCESSING, 'RIGHT', 'LEFT', 5);
@@ -123,13 +170,29 @@ async function main() {
       await sleep(config.baseBackoffMs);
       continue;
     }
+
+    const dbOk = await checkPostgresHealth(false);
+    if (dbOk) {
+      // Only update heartbeat when Redis blMove succeeded and Postgres is reachable
+      writeHeartbeat();
+    }
+
     if (!raw) continue;
 
     const evt = parseEvent(raw);
+    if (!evt) {
+      await retryOrDeadLetter(raw, null, new Error('malformed JSON event'));
+      continue;
+    }
+
     try {
       await handle(evt);
+      lastDbHealthy = true;
+      lastDbCheckAt = Date.now();
       await redis.lRem(PROCESSING, 1, raw);
+      writeHeartbeat();
     } catch (e) {
+      lastDbHealthy = false;
       console.log('failed to process event:', e.message);
       await retryOrDeadLetter(raw, evt, e);
     }

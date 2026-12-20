@@ -5,6 +5,7 @@
   "scripts": {
     "build": "node build.js",
     "start": "node serve.js",
-    "test": "node --test"
+    "test": "node --test",
+    "lint": "node --check build.js serve.js safe-path.js src/app.js test/security.test.js"
   }
 }

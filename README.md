@@ -1,200 +1,255 @@
-# ArachNITT
+# Orbit Beacon (ArachNITT)
 
-This is the code for **ArachNITT**, the order tracking system at Orbit Express.
+This is my DevOps induction implementation for **ArachNITT**, the order tracking system at Orbit Express. It covers **Level 0** (security & reliability audit), **Level 1** (Dockerfiles, Compose, Nginx, health checks, build metadata), **Level 2** (Jenkins CI/CD pipeline with Gitleaks, Trivy, GHCR, SSH deploy, smoke tests, and rollback), and **Level 3** (production blue-green deployment, Let's Encrypt HTTPS, firewall rules, and failure drills).
 
-You have been hired as their first DevOps engineer. Read `TASK.md` for what you need to do. The full task document has the story, the rules and how we grade.
+---
 
-## What is in here
+## 1. How It Works
 
+1. The **Frontend** (`services/frontend`) serves the order board UI through **Nginx**.
+2. Submitting an order calls `POST /api/orders` through **Nginx** to the **API** (`services/api`).
+3. The **API** validates the payload, saves the order in **PostgreSQL**, and pushes an event onto the Redis list `order_events`.
+4. The **Worker** (`services/worker`) atomically moves the event via `BLMOVE` to `order_events_processing`, calculates an ETA, updates the order in **PostgreSQL** (`placed` → `preparing`), and removes the completed event.
+
+---
+
+## 2. Architecture & Network Isolation
+
+```mermaid
+flowchart LR
+    User["Browser / Client"] -->|"HTTP :8080 (dev) / HTTPS :443 (prod)"| Nginx["Nginx Reverse Proxy"]
+
+    subgraph FrontendNet["frontend network (bridge)"]
+        Nginx -->|"/"| Frontend["Frontend (:8080)"]
+        Nginx -->|"/api/*"| API["Express API (:3000)"]
+    end
+
+    subgraph BackendNet["backend network (bridge, internal: true)"]
+        API -->|"SQL :5432"| Postgres[("PostgreSQL 16.4")]
+        API -->|"LPUSH :6379"| Redis[("Redis 7.2.5")]
+        Worker["Worker"] -->|"BLMOVE / DLQ"| Redis
+        Worker -->|"UPDATE"| Postgres
+    end
 ```
-services/
-  api/        Node + Express API 
-  worker/     Node worker, picks up new orders from a Redis list
-  frontend/   Small static site 
-TASK.md       Your checklist
+
+- Only `nginx` publishes host ports (`${PUBLIC_HTTP_PORT:-8080}:8080` locally; `80` and `443` in production).
+- `postgres`, `redis`, `api`, `worker`, and `frontend` publish zero host ports.
+- `backend` is marked `internal: true`, isolating PostgreSQL and Redis from external access.
+
+---
+
+## 3. Repository Structure
+
+```text
+orbit-beacon/
+├── Jenkinsfile                     # Declarative CI/CD pipeline (Level 2)
+├── .gitleaks.toml                  # Narrowly scoped allowlist for removed historical .env.production
+├── docker-compose.yml              # Local full-stack orchestration (Level 1)
+├── docker-compose.prod.yml         # Production blue-green orchestration (Level 3)
+├── .env.example                    # Environment variable template (safe placeholders)
+├── nginx/
+│   ├── Dockerfile                  # Pinned non-root Nginx image
+│   ├── nginx.conf                  # Gzip, rate limiting, non-root temp paths
+│   ├── default.conf                # Local reverse proxy, caching, security headers, 50x
+│   ├── default.prod.conf.template  # Production HTTPS + HTTP->HTTPS redirect template
+│   ├── prod-upstreams.conf         # Blue/green upstream target swapped on deploy
+│   └── 50x.html                    # Custom error page
+├── services/
+│   ├── api/                        # Express API, transactional migrations, unit & integration tests
+│   ├── frontend/                   # Static site, SHA-256 asset fingerprinting build.js, security tests
+│   └── worker/                     # Reliable Redis->Postgres worker, exponential backoff, DLQ, tests
+├── scripts/
+│   ├── build.sh                    # Resolves Git SHA, UTC build time, GitHub username & builds images
+│   ├── check-image-sizes.sh        # Enforces image size limits
+│   ├── lint.sh                     # JS syntax lint, unit tests, shellcheck/bash -n, compose & nginx -t
+│   ├── smoke-test.sh               # End-to-end health, version, order flow & SQLi verification
+│   ├── deploy-blue-green.sh        # Zero-downtime blue-green cutover + automatic rollback
+│   ├── init-letsencrypt.sh         # Certbot TLS provisioning
+│   ├── setup-firewall.sh           # UFW firewall rules (22, 80, 443 only)
+│   ├── failure-drills.sh           # Controlled Postgres, Redis, Worker & API failure drills
+│   └── verify-all.sh               # Full local verification runner
+└── docs/
+    ├── TASK_TRACKER.md             # L0.1-L3.6 checklist
+    ├── MANUAL_SETUP.md             # External Jenkins, GHCR, VM, DNS & secret rotation steps
+    ├── DEMO_GUIDE.md               # Live demo commands & talking points
+    └── PI_PREPARATION.md           # Concept notes & 60 interview Q&As
 ```
 
-## How it works
+---
 
-1. The frontend calls the API (`/api/orders`).
-2. The API saves the order in Postgres and pushes an event into the Redis list `order_events`.
-3. The worker takes the event from Redis and updates the order in Postgres.
+## 4. Prerequisites
 
-Postgres needs its tables created first. The SQL files are in `services/api/migrations/`.
+- Docker Engine + Docker Compose v2
+- Node.js 18+ (tested with Node v24.20.0)
+- `curl`, `jq`, `git`
+- For CI/CD & Production: Jenkins, GitHub PAT (`write:packages`), Gitleaks, Trivy, Linux cloud VM (Ubuntu 24.04), and a domain name for Let's Encrypt.
 
-## Running parts locally (without Docker)
+---
 
-You need Node 18+, Postgres and Redis running on your machine.
+## 5. Local Setup & Verification
 
 ```bash
-cd services/api && npm install && npm run migrate && npm start
-cd services/worker && npm install && npm start
-cd services/frontend && npm run build && npm start
-```
+# 1. Create local .env from template and set passwords/secrets
+cp .env.example .env
 
-The API listens on port 3000 and the frontend on 8080.
+# 2. Build images with real COMMIT_SHA, UTC BUILD_TIME, and GITHUB_USERNAME
+./scripts/build.sh
 
-## Your repo
-
-Fork this repo and start working... Put your GitHub username in your `/version` endpoint, as the task asks.
-
-Good luck... Continue weaving..
-
-## Dockerization and Infrastructure (Level 1 audit + implementation)
-
-### What I found during the initial audit
-I inspected the repo structure (`services/api`, `services/frontend`, `services/worker`), existing Dockerfiles, `.dockerignore` files, compose/env/nginx files, API routes, DB/Redis logic, tests, and git status.
-
-| ID | Requirement | Status | Existing file and line number | Missing implementation | Planned fix |
-|---|---|---|---|---|---|
-| R01 | Dockerfiles (multi-stage, pinned, non-root, .dockerignore, minimal runtime) | PARTIALLY COMPLETED | `services/api/Dockerfile:1-19`, `services/worker/Dockerfile:1-18`, `services/frontend/Dockerfile:1-22`, `services/*/.dockerignore` | No HEALTHCHECK in Dockerfiles; API image did not carry build metadata; frontend build default API URL was localhost; no root .dockerignore; no Nginx image | Add metadata args/labels env in API Dockerfile, add Docker HEALTHCHECKs, fix frontend default API base to `/api`, add nginx image, keep pinned multi-stage non-root builds |
-| R02 | Health checks for all services + real `/health` | PARTIALLY COMPLETED | `services/api/src/index.js:16-32` (old health); no compose | `/health` returned `{status:'ok'/'degraded', checks:{postgres,redis}}` not the required shape; no timeout-bounded checks; no `/version`; worker had no heartbeat/health endpoint; no compose healthchecks for postgres/redis/nginx/frontend | Implement `/health` returning `{status,postgres,redis}` with 200/503 and bounded timeouts; add `/version`; add worker heartbeat file + Docker healthcheck; add compose healthchecks for all 6 services |
-| R03 | Docker Compose full stack, healthy depends_on, networks, volumes, limits, env, restart, only nginx publishes ports | NOT IMPLEMENTED | none | No `docker-compose.yml` | Add compose with 6 services, named volumes, frontend/backend networks (backend internal), health-based depends_on, restart policies, resource limits, env config |
-| R04 | Env config, .env.example, no hardcoded secrets, no secrets in build args, validation | PARTIALLY COMPLETED | `services/api/src/config.js:1-35`, `services/api/.env.production` (tracked in git history; contained real-looking secrets) | No root `.env.example`; tracked secret env file existed in git history; compose missing; frontend/API had some localhost defaults in build/dockerfile | Add root `.env.example` with safe placeholders; remove tracked `services/api/.env.production` from working tree/index (history still contains it—credentials must be rotated); keep runtime validation in config; no secrets in build args |
-| R05 | Image size measurement/optimization, limits, script, README table | NOT IMPLEMENTED | existing Dockerfiles only | No baseline measurements, no size-check script, no limits/table | Measure baseline images before changes, build optimized images, add `scripts/check-image-sizes.sh`, document actual sizes/limits |
-| R06 | Nginx reverse proxy, only public entry, gzip, security headers, rate limit, caching, custom error page, no version disclosure | NOT IMPLEMENTED | none | No nginx config | Add `nginx/` Dockerfile+config: proxy `/` to frontend and `/api/` to API, gzip, security headers, rate limit (429), static asset caching + no-store for HTML/API, custom 50x page preserving status, `server_tokens off`, health endpoint |
-| R07 | Network isolation (only nginx published; postgres/redis not reachable externally) | NOT IMPLEMENTED | no compose | No network isolation | Compose: only nginx publishes `8080`; postgres/redis/api/worker/frontend no host ports; backend network internal; services joined only where needed |
-| R08 | `/version` with commit SHA, build time UTC, GitHub username injected at build | NOT IMPLEMENTED | no endpoint | No version endpoint/build metadata mechanism | Add `/version` and `/api/version`; inject `COMMIT_SHA`, `BUILD_TIME`, `GITHUB_USERNAME` via Docker build args/env; add `scripts/build.sh` that resolves metadata (git SHA, UTC timestamp, `gh api user` or explicit env) and refuses to guess |
-
-### What was already implemented (preserved)
-- Multi-stage Dockerfiles for API/worker/frontend with pinned `node:22.11.0-alpine3.20`, non-root `USER node`, and `.dockerignore` files.
-- API config validation for required secrets (`DB_USER/DB_PASSWORD/DB_NAME/JWT_SECRET`) in `services/api/src/config.js`.
-- Parameterized SQL queries and input validation in API (`services/api/src/utils.js`, `services/api/src/index.js`).
-- Frontend safe path handling and static-serving tests (`services/frontend/safe-path.js`).
-- Worker retry/backoff + dead-letter logic and Redis reconnection error handling (`services/worker/src/index.js`).
-- Migration tracking table (`services/api/src/migrate.js`) and existing tests.
-
-### What I changed and why
-- `services/api/src/index.js`: made `/health` return the required JSON shape (`status`, `postgres`, `redis`) with HTTP 200 only when both are healthy and 503 otherwise; added bounded timeout checks; added `/version` and `/api/version` reading build-time env metadata. This satisfies the health contract and keeps checks lightweight.
-- `services/worker/src/index.js`: added heartbeat file updates (`/tmp/worker-heartbeat`) in the worker loop/startup so Docker can verify the worker loop is functioning, not just that the process exists.
-- `services/frontend/serve.js`: added `/healthz`, SPA fallback for extensionless routes, explicit no-store for HTML, and configurable port. This supports container health checks and Nginx frontend routing.
-- Dockerfiles: added Docker `HEALTHCHECK`s; added API build args/env for `COMMIT_SHA`, `BUILD_TIME`, `GITHUB_USERNAME` (non-secret metadata only); changed frontend default `API_BASE_URL` to `/api` for Nginx routing.
-- `docker-compose.yml`: orchestrates postgres, redis, api, worker, frontend, nginx; uses `depends_on: condition: service_healthy`; named volumes for Postgres/Redis; restart policies; resource limits; env vars; frontend+backend networks with backend `internal: true`; only nginx publishes `${PUBLIC_HTTP_PORT:-8080}:8080`.
-- `nginx/*`: Nginx reverse proxy (only public service) with `/` -> frontend and `/api/` -> API, gzip, security headers, rate limiting (`10r/s`, burst 20, `429`), static asset caching (`7d immutable`) and no-store for HTML/API, custom 50x page preserving status, `server_tokens off`, and `/nginx-health`.
-- `.env.example`: safe placeholders for all required config (Postgres, Redis, API, frontend, worker, Nginx, ports, limits, build metadata, image names/limits). No real credentials.
-- `.gitignore` / root `.dockerignore`: ignore env files/secrets/build artifacts while keeping `.env.example` trackable.
-- `scripts/build.sh`: resolves commit SHA (`git rev-parse HEAD`), UTC build time, and GitHub username from `GITHUB_USERNAME` or authenticated `gh api user -q .login`; fails if username cannot be determined (does not guess from git remote owner or git config user.name); passes metadata as Docker build args; warns on dirty working tree.
-- `scripts/check-image-sizes.sh`: checks actual Docker image sizes against configured MB limits and exits non-zero on failure/missing image.
-- Removed tracked `services/api/.env.production` from the working tree/index state used by this branch context. The file was previously committed (history shows commits `753b60b`, `6198796`) and contained sensitive values; those credentials must be rotated/revoked. I did not rewrite git history.
-
-### Dockerfiles / build stages
-- `services/api/Dockerfile`: `deps` installs prod deps with `npm ci --omit=dev`; `runtime` copies only node_modules + `src` + `migrations` + package manifest, runs as `node`, exposes 3000, has healthcheck and build metadata env.
-- `services/worker/Dockerfile`: `deps` installs prod deps; `runtime` copies only node_modules + `src` + package manifest, runs as `node`, heartbeat healthcheck.
-- `services/frontend/Dockerfile`: `build` compiles static assets (`node build.js`) with `API_BASE_URL` build arg; `runtime` copies only `dist` + minimal server (`serve.js`, `safe-path.js`), runs as `node`, healthcheck.
-- `nginx/Dockerfile`: based on pinned `nginx:1.27.3-alpine`, copies config and custom error page, runs as `nginx` (non-root) on 8080, healthcheck uses `wget`.
-
-### Docker network architecture
-- `frontend` network (bridge): `nginx`, `frontend`, `api` (nginx needs frontend/api; API exposed only on internal networks).
-- `backend` network (bridge, `internal: true`): `api`, `worker`, `postgres`, `redis` (no external internet route; no host port publishing).
-- Only `nginx` publishes a host port (`${PUBLIC_HTTP_PORT:-8080}:8080`).
-
-### Health check implementation
-- API: `GET /health` runs `SELECT 1` (Postgres) and `PING` (Redis) in parallel with bounded timeout (`HEALTHCHECK_TIMEOUT_MS`, default 2000ms). Returns `200` with `{"status":"healthy","postgres":"healthy","redis":"healthy"}` only when both pass; otherwise `503` with unhealthy statuses. No credentials/stack traces exposed.
-- Worker: writes Unix-ms heartbeat to `/tmp/worker-heartbeat` on startup and each loop iteration; Docker healthcheck fails if heartbeat mtime is older than 30s.
-- Frontend: serves `/healthz` returning 200 JSON.
-- Nginx: `/nginx-health` returns 200 JSON; container healthcheck uses `wget`.
-- Postgres: `pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB`.
-- Redis: `redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG`.
-
-### Environment variable configuration
-- Root `.env.example` documents all vars. Real `.env` files are gitignored (`.env`, `.env.*`, `services/*/.env*`, except `.env.example`).
-- Compose uses required-var expansion for secrets (`${POSTGRES_PASSWORD:?...}` etc.).
-- API validates required DB/JWT config at startup (`services/api/src/config.js`).
-- No secrets are passed as Docker build args. Build args carry only non-secret metadata (`COMMIT_SHA`, `BUILD_TIME`, `GITHUB_USERNAME`, `API_BASE_URL`).
-
-### Build metadata generation
-- `scripts/build.sh`:
-  - `COMMIT_SHA=$(git rev-parse HEAD)`
-  - `BUILD_TIME=$(date -u +"%Y-%m-%dT%H:%M:%SZ")`
-  - `GITHUB_USERNAME` from explicit env or `gh api user -q .login`
-  - fails if username cannot be determined; does not guess from repo owner or `git config user.name`
-  - passes metadata to `docker compose build` as build args
-  - prints whether working tree is dirty (SHA does not represent uncommitted changes)
-- API Dockerfile stores metadata as runtime env; `/version` returns it.
-
-### Nginx routing and security configuration
-- `location /api/` proxies to `api_upstream` (preserves `/api/*` path; backend already serves `/api/...` and also `/health`/`/version`).
-- `location /` proxies to frontend; SPA fallback handled by frontend server for extensionless routes.
-- Security headers: `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, `Content-Security-Policy`, `Strict-Transport-Security` (`always`, including error responses where configured). CSP is restrictive (`default-src 'self'`, no `unsafe-inline`/`unsafe-eval`).
-- HSTS header is configured as requested, but HSTS only provides protection over HTTPS; for plain HTTP local deployment it is documented as a deployment consideration.
-- `server_tokens off`; `client_max_body_size 1m`; explicit proxy timeouts.
-- `nginx -t` validated config.
-
-### Rate limiting and caching
-- Rate limit: `limit_req_zone $binary_remote_addr zone=api_limit:10m rate=10r/s;` with `burst=20 nodelay;` on `/api/`; returns `429`.
-- Gzip enabled for common text/JS/JSON/CSS/SVG types.
-- Static assets (`css/js/images/fonts`): `Cache-Control: public, max-age=604800, immutable`.
-- HTML/frontend entry: `Cache-Control: no-cache` (and frontend sends no-store for HTML/healthz).
-- API responses: `Cache-Control: no-store`.
-
-### Docker image size comparison
-Measurement method: local Docker image sizes from `docker image inspect --format '{{.Size}}'` after building baseline Dockerfiles (copied from pre-change Dockerfiles) and optimized images. Size script uses `1 MB = 1,000,000 bytes`.
-
-| Service | Original size | Optimized size | Size reduction | Maximum allowed size | Status |
-|---|---:|---:|---:|---:|---|
-| api | 55.38 MB (55379031 B) | 55.38 MB (55380560 B) | -0.00 MB (-0.00%) | 250 MB | PASS |
-| worker | 54.55 MB (54550781 B) | 54.55 MB (54551782 B) | -0.00 MB (-0.00%) | 250 MB | PASS |
-| frontend | 54.26 MB (54260647 B) | 54.26 MB (54261391 B) | -0.00 MB (-0.00%) | 250 MB | PASS |
-| nginx | N/A (not present before) | 20.80 MB (20797898 B) | N/A | 60 MB | PASS |
-| postgres | N/A (official image, pre-pulled) | 99.18 MB (99175927 B) | N/A | 350 MB | PASS |
-| redis | N/A (official image, pre-pulled) | 16.79 MB (16794009 B) | N/A | 80 MB | PASS |
-
-I did not claim size reductions for app images because the existing Dockerfiles were already small multi-stage Alpine builds; the optimized builds added only healthcheck/metadata labels/env and remained effectively the same size.
-
-### Image size limits and enforcement
-- `scripts/check-image-sizes.sh` checks all six required service images and fails on missing images or limit violations.
-- Limits are configurable via env (`MAX_*_IMAGE_MB`).
-
-### Build and startup commands
-```bash
-# from repo root
-cp .env.example .env   # edit placeholders
-./scripts/build.sh     # resolves COMMIT_SHA/BUILD_TIME/GITHUB_USERNAME and builds images
-docker compose up -d
-docker compose ps
-```
-
-### Testing and verification commands
-```bash
-docker compose config --quiet
-docker compose build
-docker compose up -d
-docker compose ps
-curl -i http://localhost:8080/
-curl -s http://localhost:8080/api/health
-curl -s http://localhost:8080/api/version
+# 3. Verify image size budgets
 ./scripts/check-image-sizes.sh
-docker compose exec -T api node -e "fetch('http://127.0.0.1:3000/health').then(async r=>{console.log(r.status);console.log(await r.text())})"
-docker compose exec -T nginx nginx -t
+
+# 4. Start the full stack and wait for all 6 services to become healthy
+docker compose up -d --wait
+docker compose ps
+
+# 5. Run end-to-end smoke tests
+./scripts/smoke-test.sh http://localhost:8080
 ```
 
-### Actual test results (this run)
-- `npm test` (api/worker/frontend): PASS (19 passed, 1 skipped integration test requiring RUN_INTEGRATION=1).
-- `docker compose config --quiet`: PASS.
-- `docker compose build`: PASS (after build metadata env was set).
-- `docker compose up -d`: PASS; all 6 services became healthy.
-- `GET /` through Nginx: 200.
-- `GET /api/orders` through Nginx: 200.
-- `GET /api/health` through Nginx: 200 with `{"status":"healthy","postgres":"healthy","redis":"healthy"}`.
-- `GET /api/version` through Nginx: 200 with real commit SHA/build time/username.
-- Direct API container checks for `/health` and `/version`: PASS.
-- Postgres stop/start health check: returned 503 when Postgres unavailable, 200 after recovery.
-- Redis stop/start health check: returned 503 when Redis unavailable, 200 after recovery.
-- Worker recovered after dependency restarts and processed a new order (POST order then status became `preparing`).
-- Nginx headers present (including CSP/XFO/XCTO/Referrer-Policy/HSTS); server version hidden (`Server: nginx`).
-- Gzip observed on CSS with `Accept-Encoding: gzip`.
-- Rate limiting returned 429 on burst `/api/orders` requests.
-- Static asset cache headers (`public, max-age=604800, immutable`) observed; HTML/API no-cache/no-store.
-- Custom 50x page returned on stopped frontend with HTTP 504 and security headers.
-- Only nginx published host port (`0.0.0.0:8080->8080`); postgres/redis/api/worker/frontend not published.
-- Container users: api/worker/frontend/node, nginx/nginx; postgres/redis containers start as root but main service processes run as `postgres` and `redis` (verified with `ps`).
-- `docker network inspect` showed backend network `internal=true`.
-- `./scripts/check-image-sizes.sh`: PASS.
-- Persistence check: after `docker compose down` (no volume deletion) and `up -d`, orders count remained 4.
+---
 
-### Remaining limitations / deployment considerations
-- HSTS is configured but only effective over HTTPS; TLS termination/certificates must be configured for real HTTPS deployment.
-- `services/api/.env.production` was previously committed to git history (contains sensitive values). I removed it from the working state but did not rewrite history; secrets must be rotated/revoked.
-- The build metadata in this run used `GITHUB_USERNAME=vikash` (explicit env). In other environments run `scripts/build.sh` with authenticated `gh` or set `GITHUB_USERNAME` explicitly.
-- Compose `cpus`/`mem_limit` are enforced in Docker Compose/non-Swarm setups depending on Docker engine support; I verified containers started with these settings but did not run a load test.
-- Integration test (`RUN_INTEGRATION=1`) was not run; unit tests passed.
+## 6. Environment Variable Reference
+
+| Variable | Purpose | Example / Default |
+|---|---|---|
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` | PostgreSQL database & credentials | `beacon` / `beacon` / placeholder |
+| `REDIS_PASSWORD` | Redis `requirepass` secret | placeholder |
+| `JWT_SECRET` | API secret validated at startup | placeholder |
+| `ALLOWED_ORIGINS` | Allowed CORS origins | `http://localhost:8080` |
+| `HEALTHCHECK_TIMEOUT_MS` | Timeout for `/health` DB/Redis checks | `2000` |
+| `API_BASE_URL` | Frontend build-time API path | `/api` |
+| `WORKER_MAX_ATTEMPTS`, `WORKER_BASE_BACKOFF_MS` | Worker retry count and base backoff | `5`, `1000` |
+| `PUBLIC_HTTP_PORT` | Host port mapped to Nginx `:8080` | `8080` |
+| `GITHUB_USERNAME` | Build-time username for `/version` | `vikashdharsan245-byte` |
+
+---
+
+## 7. Docker Architecture & Image Sizes
+
+- **Multi-stage Node builds (`api`, `worker`, `frontend`):** Based on pinned `node:22.11.0-alpine3.20`, running as non-root `USER node`, with `.dockerignore` files excluding `node_modules`, `.env`, and docs.
+- **Single-stage Nginx (`nginx/Dockerfile`):** Based on pinned `nginx:1.27.3-alpine`, running as non-root `USER nginx`. Multi-stage is unnecessary here because Nginx has no build or compilation step.
+- **Build Metadata:** `scripts/build.sh` passes `COMMIT_SHA`, `BUILD_TIME`, and `GITHUB_USERNAME` as build args into `ENV` inside the API image; `docker-compose.yml` does not override them at runtime.
+
+| Service | Measured Size | Limit | Status |
+|---|---|---|---|
+| `api` | 55.38 MB | 250 MB | PASS |
+| `worker` | 54.55 MB | 250 MB | PASS |
+| `frontend` | 54.26 MB | 250 MB | PASS |
+| `nginx` | 20.80 MB | 60 MB | PASS |
+| `postgres` | 99.18 MB | 350 MB | PASS |
+| `redis` | 16.79 MB | 80 MB | PASS |
+
+---
+
+## 8. Nginx Configuration
+
+- **API Routing:** `location ^~ /api/` prevents static asset regexes from matching `/api/*.js` or `/api/*.css`.
+- **Caching:** `services/frontend/build.js` fingerprints `app.<hash>.js` and `style.<hash>.css` so they can be cached `public, max-age=31536000, immutable`, while unfingerprinted assets use `must-revalidate`, and `/env.js`, `index.html`, and `/api/` use `no-store`.
+- **Security & Performance:** `server_tokens off`, gzip compression, rate limiting (`10r/s`, `burst=20 nodelay`, HTTP `429`), security headers (`CSP`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy`), and custom `50x.html` preserving upstream status codes.
+
+---
+
+## 9. CI/CD Pipeline (Level 2)
+
+```mermaid
+flowchart LR
+    GH["GitHub Push (main)"] -->|Webhook| J["Jenkins Checkout + Metadata"]
+    J --> Lint["Lint & Unit Tests (scripts/lint.sh)"]
+    Lint --> GL["Gitleaks Secret Scan"]
+    GL --> Build["Docker Build (SHA tags) + Size Check"]
+    Build --> Trivy["Trivy Scan (Fail on HIGH/CRITICAL)"]
+    Trivy --> Push["Push to GHCR"]
+    Push --> SSH["SSH Blue-Green Deploy (StrictHostKeyChecking=yes)"]
+    SSH --> Smoke["Smoke Test (scripts/smoke-test.sh)"]
+    Smoke -->|Pass| Done["Live Traffic on New SHA"]
+    Smoke -->|Fail| RB["Auto-Rollback to Previous Color/SHA"]
+```
+
+- **Pipeline Hygiene (`Jenkinsfile`):** `disableConcurrentBuilds()`, `buildDiscarder`, stage `timeout()`s, `branch 'main'` deployment guard, and `cleanWs()`.
+- **Credentials & Webhook:** Setup instructions are in [docs/MANUAL_SETUP.md](file:///home/vikash/orbit-beacon/docs/MANUAL_SETUP.md).
+
+---
+
+## 10. Production Deployment, HTTPS & Zero-Downtime (Level 3)
+
+```mermaid
+sequenceDiagram
+    participant N as Nginx (:80/:443)
+    participant B as Blue (Active)
+    participant G as Green (Candidate)
+    Note over N,B: Active traffic served by Blue
+    G->>G: Start api-green & frontend-green + wait healthy
+    N->>N: Update nginx/prod-upstreams.conf -> Green
+    N->>N: nginx -t && nginx -s reload
+    N->>G: Run scripts/smoke-test.sh
+    Note over B: Stop old Blue containers (image kept for rollback)
+```
+
+- **HTTPS:** [nginx/default.prod.conf.template](file:///home/vikash/orbit-beacon/nginx/default.prod.conf.template) + [scripts/init-letsencrypt.sh](file:///home/vikash/orbit-beacon/scripts/init-letsencrypt.sh) configure Let's Encrypt Certbot webroot, 301 HTTP→HTTPS redirect, TLS 1.2/1.3, HSTS, and renewal cron.
+- **Firewall:** [scripts/setup-firewall.sh](file:///home/vikash/orbit-beacon/scripts/setup-firewall.sh) configures UFW to allow only ports `22`, `80`, and `443`.
+- **Single Worker:** Only one active `worker` runs at a time so two workers don't race on `order_events`.
+- **Rollback Limitation:** `./scripts/deploy-blue-green.sh --rollback` restores the previous healthy color and tag automatically, but irreversible SQL migrations (e.g., `DROP COLUMN`) cannot be undone by container rollback.
+
+---
+
+## 11. Risk Table (Level 0 + Level 1 Audit)
+
+| ID | Description | Affected File(s) | Severity | How Discovered | What I Changed | Verification | Remaining Limitations |
+|---|---|---|---|---|---|---|---|
+| R01 | `.env.production` tracked in initial Git commit | `services/api/.env.production` (history) | High | `git ls-files` & `git log` | Removed from HEAD; added `.gitignore` & `.gitleaks.toml` | `git ls-files \| grep .env` | Present in historical commits `753b60b`/`6198796`; rotate old secrets |
+| R02 | Hardcoded credentials in source | `services/api/src/config.js`, `worker/src/index.js` | High | Code audit | Externalized to required env vars with startup checks | `npm test` | Requires `.env` at runtime |
+| R03 | SQL injection in status filter | `services/api/src/index.js` | High | Code audit | Parameterized `$1` query + `isValidStatus` allowlist | `utils.test.js` | None |
+| R04 | Unsafe `innerHTML` rendering (XSS) | `services/frontend/src/app.js` | High | Code audit | Replaced with `textContent` / safe DOM nodes | `security.test.js` | None |
+| R05 | Unbounded worker memory allocation | `services/worker/src/index.js` | High | Code audit | Removed 256 KB buffer & unbounded history array | Code review | None |
+| R06 | Secrets printed in logs | `services/api/src/index.js`, `Jenkinsfile` | High | Code audit | Redacted logs; `withCredentials` masking in Jenkins | Code review | None |
+| R07 | Stack traces exposed to clients | `services/api/src/index.js` | High | Code audit | Generic JSON error responses; details logged server-side | Code review | None |
+| R08 | Migrations lacked tracking & `initdb.d` conflict | `services/api/src/migrate.js`, `docker-compose.yml` | Medium | Compose + code audit | Removed `initdb.d` mount; API runs `runMigrations()` on startup | `npm run lint` | Irreversible SQL needs manual down-migration |
+| R09 | Frontend API URL hardcoded to localhost | `services/frontend/build.js` | Medium | Code audit | Default `/api` via `API_BASE_URL`; `env.js` served `no-store` | `npm run build` | None |
+| R10 | Path traversal in static server | `services/frontend/safe-path.js` | High | Code audit | `path.resolve` boundary check + null-byte/decode guards | `security.test.js` | None |
+| R11 | Unrestricted CORS | `services/api/src/index.js` | Medium | Code audit | `ALLOWED_ORIGINS` allowlist | Config review | None |
+| R12 | `/health` & worker heartbeat gave false positives | `api/src/index.js`, `worker/src/index.js` | Medium | Code + healthcheck audit | API checks Postgres+Redis with 2s timeout; worker heartbeat updates only on Redis+DB success | `npm run lint` | Test live via `failure-drills.sh` |
+| R13 | Worker lacked backoff & reliable ack | `services/worker/src/index.js` | Medium | Code audit | `BLMOVE` + `recoverInFlight()` + exponential backoff + DLQ | `process.test.js` | At-least-once delivery |
+| R14 | Incomplete request validation | `services/api/src/utils.js` | Medium | Code audit | Type, trim, length, and object checks | `utils.test.js` | None |
+| R15 | Build metadata overridden to `unknown` at runtime | `docker-compose.yml` | Medium | Compose audit | Removed runtime `COMMIT_SHA`/`BUILD_TIME`/`GITHUB_USERNAME` overrides | `./scripts/build.sh --print-meta` | None |
+| R16 | Nginx regex precedence & stale JS/CSS caching | `nginx/default.conf`, `frontend/build.js` | Medium | Nginx audit | Added `^~ /api/`, fingerprinted JS/CSS in `build.js`, `must-revalidate` for unfingerprinted | `npm run build` | None |
+
+---
+
+## 12. Decision Log
+
+1. **Removed `initdb.d` mount and ran `migrate.js` in API `main()`:** Ensures existing `postgres_data` volumes receive new migrations and `schema_migrations` stays accurate.
+2. **Removed build metadata vars from Compose `environment:`:** Prevents `unknown` runtime values from overwriting `ARG`/`ENV` baked into the API image.
+3. **Fingerprinted JS/CSS in `services/frontend/build.js`:** Enables 1-year `immutable` caching for hashed bundles while keeping `env.js` and `index.html` `no-store`.
+4. **Used `location ^~ /api/` in Nginx:** Stops static asset regexes from hijacking `/api/*` endpoints.
+5. **Updated worker heartbeat only on Redis `BLMOVE` + Postgres `SELECT 1` success:** Prevents a stalled worker from reporting healthy.
+6. **Kept `nginx/Dockerfile` single-stage:** No build step exists for Nginx, so multi-stage adds no benefit.
+7. **Blue-green API/Frontend with a single active Worker:** Zero-downtime HTTP cutover via `nginx -s reload` without duplicate queue consumers.
+8. **Narrow `.gitleaks.toml` allowlist instead of rewriting Git history:** Preserves commit history while failing on any new secret and rotating old credentials.
+
+---
+
+## 13. Failure Drills
+
+Automated in [scripts/failure-drills.sh](file:///home/vikash/orbit-beacon/scripts/failure-drills.sh):
+1. **PostgreSQL Unavailability:** Stopping `postgres` causes `/api/health` to return `503` within 2s; starting `postgres` restores `200`.
+2. **Redis Unavailability:** Stopping `redis` causes `/api/health` to return `503` and pauses worker heartbeat updates; starting `redis` restores `200`.
+3. **Worker Failure:** Creating an order while `worker` is stopped queues it in `order_events`; starting `worker` drains and processes it to `preparing`.
+4. **API Kill:** Killing `api` recovers via `restart: unless-stopped` / `docker compose start`.
+
+---
+
+## 14. Verification Evidence & Task Matrix
+
+- `./scripts/lint.sh`: JS syntax lint (`node --check`) passed on `api`, `worker`, `frontend`; unit tests passed (`api`: 8 passed, 1 skipped integration test requiring `RUN_INTEGRATION=1`; `worker`: 4 passed; `frontend`: 7 passed); `bash -n` passed on all 9 scripts; `docker compose config --quiet` passed.
+- `./scripts/build.sh --print-meta`: Resolved `COMMIT_SHA`, UTC `BUILD_TIME`, and `GITHUB_USERNAME=vikashdharsan245-byte`.
+- `docker compose -f docker-compose.prod.yml --env-file .env.example config --quiet`: Valid.
+- Full checklist: [docs/TASK_TRACKER.md](file:///home/vikash/orbit-beacon/docs/TASK_TRACKER.md) | Demo script: [docs/DEMO_GUIDE.md](file:///home/vikash/orbit-beacon/docs/DEMO_GUIDE.md) | PI prep: [docs/PI_PREPARATION.md](file:///home/vikash/orbit-beacon/docs/PI_PREPARATION.md).
+
+---
+
+## 15. Troubleshooting
+
+- **`/api/version` returns `unknown`:** Build with `./scripts/build.sh` and ensure `COMMIT_SHA` is not set in `.env`.
+- **Worker `unhealthy`:** Check `docker compose logs worker` to see whether Redis or Postgres is unreachable.
+- **Nginx `502`/`504`:** Run `docker compose ps` to confirm `api` and `frontend` are healthy.
+- **HTTP `429`:** Requests exceeded `10r/s` (`burst=20`) on `/api/`.

@@ -4,7 +4,7 @@ const fs = require('fs');
 const path = require('path');
 const pool = require('./db');
 
-async function run() {
+async function runMigrations({ closePool = false } = {}) {
   const dir = path.join(__dirname, '..', 'migrations');
   await pool.query(
     'CREATE TABLE IF NOT EXISTS schema_migrations (' +
@@ -36,10 +36,16 @@ async function run() {
     }
   }
   console.log('migrations done');
-  await pool.end();
+  if (closePool) {
+    await pool.end();
+  }
 }
 
-run().catch((e) => {
-  console.error('migration failed:', e.message);
-  process.exit(1);
-});
+if (require.main === module) {
+  runMigrations({ closePool: true }).catch((e) => {
+    console.error('migration failed:', e.message);
+    process.exit(1);
+  });
+}
+
+module.exports = { runMigrations };

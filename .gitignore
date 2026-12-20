@@ -11,3 +11,7 @@ npm-debug.log*
 .vscode/
 .idea/
 coverage/
+.deploy-state/
+trivy-reports/
+gitleaks-report.json
+nginx/default.prod.conf

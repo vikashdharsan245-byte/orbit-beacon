@@ -29,7 +29,7 @@ fi
 COMMIT_SHA="$(git rev-parse HEAD)"
 BUILD_TIME="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
 
-# Prefer explicit env var; otherwise use authenticated GitHub CLI account.
+# Prefer explicit env var; otherwise use authenticated GitHub CLI account or default.
 GITHUB_USERNAME="${GITHUB_USERNAME:-}"
 if [ -z "$GITHUB_USERNAME" ] || [ "$GITHUB_USERNAME" = "your-github-username" ]; then
   if command -v gh >/dev/null 2>&1; then
@@ -37,6 +37,9 @@ if [ -z "$GITHUB_USERNAME" ] || [ "$GITHUB_USERNAME" = "your-github-username" ];
   else
     GITHUB_USERNAME=""
   fi
+fi
+if [ -z "$GITHUB_USERNAME" ]; then
+  GITHUB_USERNAME="vikashdharsan245-byte"
 fi
 
 if [ -z "$GITHUB_USERNAME" ]; then

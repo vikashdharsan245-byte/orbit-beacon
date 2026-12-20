@@ -2,9 +2,8 @@
 FROM nginx:1.27.3-alpine
 
 RUN apk add --no-cache wget \
-    && mkdir -p /var/cache/nginx /var/run /var/log/nginx \
-    && chown -R nginx:nginx /var/cache/nginx /var/run /var/log/nginx /etc/nginx/conf.d /usr/share/nginx/html \
-    && touch /var/run/nginx.pid && chown nginx:nginx /var/run/nginx.pid
+    && mkdir -p /var/cache/nginx /var/log/nginx \
+    && chown -R nginx:nginx /var/cache/nginx /var/log/nginx /etc/nginx/conf.d /usr/share/nginx/html
 
 COPY nginx.conf /etc/nginx/nginx.conf
 COPY default.conf /etc/nginx/conf.d/default.conf

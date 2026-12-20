@@ -5,6 +5,7 @@ const _ = require('lodash');
 const config = require('./config');
 const pool = require('./db');
 const redis = require('./redis');
+const { runMigrations } = require('./migrate');
 const { validateOrder, formatOrder, isValidStatus } = require('./utils');
 
 const app = express();
@@ -64,6 +65,7 @@ async function healthHandler(req, res) {
 }
 
 function versionHandler(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
     commit_sha: process.env.COMMIT_SHA || 'unknown',
     build_time: process.env.BUILD_TIME || 'unknown',
@@ -145,8 +147,12 @@ app.use((err, req, res, next) => {
 });
 
 async function main() {
+  await runMigrations();
   await redis.connect();
   app.listen(config.port, () => console.log('Beacon API listening on', config.port));
 }
 
-main();
+main().catch((e) => {
+  console.error('failed to start Beacon API:', e.message);
+  process.exit(1);
+});
